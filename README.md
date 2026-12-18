@@ -8,8 +8,11 @@ Made for the **Complete Edition (1.2.0.x)** with **FusionFix**. It's tested on 1
 
 | Do this | What happens |
 |---|---|
-| Press **F5** while playing | The game's own save menu opens. Pick a slot as usual |
-| Load that save, or start the game (it loads your latest save) | You're put back where you pressed F5: same spot, same direction, same room, in the car you were driving |
+| Open the pause menu (**Start** or **Esc**), go to **Game**, choose **Save** | The pause menu closes and the game's own save screen opens. Pick a slot as usual |
+| Or press **F5** while playing | Same as above, without the pause menu |
+| Load that save, or start the game (it loads your latest save) | You're put back where you were when you paused: same spot, same direction, same room, in the car you were driving |
+
+**Save** is the first entry in the pause menu's Game tab, above Load. No key binding is needed: it works with the controller or the keyboard like the rest of the menu.
 
 When you load a save made with the mod, it also restores your health, armour, wanted level, selected weapon, the clock and the weather. If you were driving, it recreates the car with its colours, damage and dirt, and puts you in the driver's seat.
 
@@ -36,6 +39,7 @@ To remove it, run **Uninstall.cmd**. Add `-RemoveRecords` to also delete the pos
 
 | Setting | Default | |
 |---|---|---|
+| `PauseMenuEntry` | `1` | The **Save** entry in the pause menu's Game tab |
 | `SaveKey` | `F5` | For example `F9`, `Insert`, `Ctrl+S`, `MediaStop` |
 | `ControllerCombo` | empty (off) | Buttons to hold together, for example `Back+DpadDown` |
 | `ControllerHoldMs` | `800` | How long to hold the combo, in milliseconds |
@@ -45,7 +49,7 @@ To remove it, run **Uninstall.cmd**. Add `-RemoveRecords` to also delete the pos
 | `AllowDuringMission` | `0` | See above |
 | `Messages` | `1` | On-screen messages |
 
-**Steam controller:** bind a Steam Guide Button Chord (for example Steam + Y) to **Keyboard F5**. This is the same setup as GamePause.
+You don't need a controller binding: use **Save** in the pause menu. If you'd also like a one-button save, bind a Steam Guide Button Chord (for example Steam + Y) to **Keyboard F5**, the same setup as GamePause.
 
 ## Updates
 
@@ -60,9 +64,10 @@ To remove it, run **Uninstall.cmd**. Add `-RemoveRecords` to also delete the pos
 
 | Step | What the mod does |
 |---|---|
+| **Pause menu entry** | The pause menu comes from `frontend_menus.xml`; FusionFix ships its own copy. When the game opens that file, the mod hands it a copy with one more row in the Game tab: **Save**, using the game's own Resume action, so choosing it closes the menu. A small thread watches the menu screen and selected row, the same way FusionFix reads them. When the menu closes because Save was chosen, the mod opens the save screen, as F5 does. The original file is never changed, so FusionFix updates keep working. The save screen can't be opened from inside the pause menu, because there the game treats it as the Load screen |
 | **Save** | Reads the game state through the game's own script functions (natives), opens the save menu, waits for the game to write the save file, and stores a small record next to it. The record holds a hash of the save file's contents |
 | **Load** | Watches which save file the game reads. If that file still matches a record, and the loaded game agrees with it (episode, money, clock), it moves you back once the game is playable |
-| **Hooks** | Hooks `CGame::Process` and the game's file reads. Game addresses are found with the same byte patterns FusionFix uses |
+| **Hooks** | Hooks `CGame::Process` and the game's file opens and reads. Game addresses are found with the same byte patterns FusionFix uses |
 
 The log is at `GTAIV\plugins\IVSaveAnywhere.log`. It records every save, every load, and the reason whenever it does nothing.
 

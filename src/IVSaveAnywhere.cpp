@@ -2,7 +2,8 @@
 //
 // An ASI plugin for GTA IV / EFLC Complete Edition (1.2.0.x), loaded by the ASI loader that ships with FusionFix.
 //
-// Save: press the save key (default F5) or the controller combo. The mod records where you are (position, heading,
+// Save: choose Save in the pause menu's Game tab, or press the save key (default F5) or the controller combo. The mod
+//       records where you are (position, heading,
 //       interior room, the vehicle you drive, health, armour, wanted level, weapon, clock, weather) and opens the
 //       game's own save menu. When the game writes the save file, the mod stores that record next to it, tied to the
 //       file by a hash of its contents.
@@ -57,6 +58,7 @@ struct Config
     bool restoreClockWeather = true;
     bool allowDuringMission = false;
     bool messages = true;
+    bool menuEntry = true; // Save in the pause menu's Game tab
 } g_cfg;
 
 void Log(const char* fmt, ...)
@@ -216,8 +218,10 @@ void LoadConfig()
     g_cfg.restoreClockWeather = IniBool(L"RestoreClockAndWeather", true);
     g_cfg.allowDuringMission = IniBool(L"AllowDuringMission", false);
     g_cfg.messages = IniBool(L"Messages", true);
-    Log("Settings: SaveKey=%s ControllerCombo=%s RestoreVehicle=%d RestoreWantedLevel=%d RestoreClockAndWeather=%d AllowDuringMission=%d",
-        Narrow(key).c_str(), Narrow(combo).c_str(), g_cfg.restoreVehicle, g_cfg.restoreWanted, g_cfg.restoreClockWeather, g_cfg.allowDuringMission);
+    g_cfg.menuEntry = IniBool(L"PauseMenuEntry", true);
+    Log("Settings: PauseMenuEntry=%d SaveKey=%s ControllerCombo=%s RestoreVehicle=%d RestoreWantedLevel=%d RestoreClockAndWeather=%d AllowDuringMission=%d",
+        g_cfg.menuEntry, Narrow(key).c_str(), Narrow(combo).c_str(), g_cfg.restoreVehicle, g_cfg.restoreWanted, g_cfg.restoreClockWeather,
+        g_cfg.allowDuringMission);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -613,6 +617,8 @@ uint64_t g_pendingSinceFt; // FILETIME (UTC) when the menu was opened
 ULONGLONG g_pendingDeadline;
 ULONGLONG g_ignoreReadsUntil;
 
+const char* g_pendingFrom = "save key"; // what opened the save menu, for the log
+
 // Save files the game read in full: candidates for "the save that was just loaded"
 struct ReadEvent { std::wstring path; ULONGLONG tick; };
 std::vector<ReadEvent> g_fullReads;
@@ -657,8 +663,118 @@ void TrackOpen(HANDLE h, const std::wstring& path, DWORD access)
     LeaveCriticalSection(&g_fileCs);
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Pause menu: a Save entry in the Game tab
+//
+// The pause menu is described by common\data\frontend_menus.xml (FusionFix ships its own copy in update\). When the
+// game opens that file, it gets a copy with one more row at the top of the Game tab: "Save", with the game's own
+// "resume" action, so choosing it closes the pause menu. The mod sees that the Save row was chosen (the menu closed
+// with that row selected, by a select press) and opens the game's save screen, as the save key does. The file
+// itself is never changed, so FusionFix updates keep working. (The save screen can't be opened from inside the pause
+// menu: there it only loads.)
+// ---------------------------------------------------------------------------------------------------------------------
+
+bool IsMenuFile(const wchar_t* path)
+{
+    size_t n = wcslen(path), m = wcslen(L"frontend_menus.xml");
+    return n >= m && _wcsicmp(path + n - m, L"frontend_menus.xml") == 0 &&
+           (n == m || path[n - m - 1] == L'\\' || path[n - m - 1] == L'/');
+}
+
+const char kSaveEntry[] =
+    "<options action=\"MENUOPT_RESUME\" label=\"MH_SAV\" value=\"PREF_NULL\" scaler=\"0\" displayValue=\"MENU_DISPLAY_NONE\" />";
+
+std::wstring PatchedMenuFile(const std::wstring& path)
+{
+    static std::unordered_map<std::wstring, std::wstring> done;
+    std::wstring key = Lower(path);
+    EnterCriticalSection(&g_fileCs);
+    auto it = done.find(key);
+    if (it != done.end())
+    {
+        std::wstring r = it->second;
+        LeaveCriticalSection(&g_fileCs);
+        return r;
+    }
+    LeaveCriticalSection(&g_fileCs);
+
+    std::wstring result;
+    std::string xml;
+    HANDLE h = g_origCreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE)
+    {
+        char buf[16384];
+        DWORD got = 0;
+        while (ReadFile(h, buf, sizeof buf, &got, nullptr) && got) xml.append(buf, got);
+        CloseHandle(h);
+    }
+
+    size_t menu = xml.find("enum=\"SCR_GAME\"");
+    size_t end = menu == std::string::npos ? std::string::npos : xml.find("</menu>", menu);
+    if (xml.empty())
+        ; // a path the game tries that isn't a file (update:\, the game falls back to the next one)
+    else if (menu == std::string::npos || end == std::string::npos)
+        Log("Pause menu: Game tab not found in %s - no Save entry", Narrow(path).c_str());
+    else if (xml.substr(menu, end - menu).find("label=\"MH_SAV\"") != std::string::npos)
+        Log("Pause menu: %s already has a Save entry", Narrow(path).c_str());
+    else
+    {
+        // First line of the Game tab (before Load Game), with the same indentation
+        size_t first = xml.find("<options", menu);
+        if (first != std::string::npos && first < end)
+        {
+            size_t lineStart = xml.rfind('\n', first);
+            lineStart = lineStart == std::string::npos ? 0 : lineStart + 1;
+            std::string indent = xml.substr(lineStart, first - lineStart);
+            bool crlf = xml.find("\r\n") != std::string::npos;
+            xml.insert(lineStart, indent + kSaveEntry + (crlf ? "\r\n" : "\n"));
+
+            wchar_t name[64];
+            uint64_t hsh = 1469598103934665603ULL;
+            for (wchar_t c : key) hsh = (hsh ^ (uint64_t)c) * 1099511628211ULL;
+            swprintf(name, 64, L"\\frontend_menus_%08X.xml", (unsigned)(hsh ^ (hsh >> 32)));
+            std::wstring dir = g_dataDir + L"\\menu";
+            CreateDirectoryW(g_dataDir.c_str(), nullptr);
+            CreateDirectoryW(dir.c_str(), nullptr);
+            std::wstring out = dir + name;
+            HANDLE w = CreateFileW(out.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            DWORD wrote = 0;
+            if (w != INVALID_HANDLE_VALUE && WriteFile(w, xml.data(), (DWORD)xml.size(), &wrote, nullptr) && wrote == xml.size())
+            {
+                result = out;
+                Log("Pause menu: added Save to the Game tab (%s)", Narrow(path).c_str());
+            }
+            else
+                Log("Pause menu: could not write %s", Narrow(out).c_str());
+            if (w != INVALID_HANDLE_VALUE) CloseHandle(w);
+        }
+    }
+
+    EnterCriticalSection(&g_fileCs);
+    done[key] = result;
+    LeaveCriticalSection(&g_fileCs);
+    return result;
+}
+
+bool MenuDetectionReady(); // the menu addresses the Save row needs (below)
+
+bool WantsMenuPatch(const wchar_t* name, DWORD access)
+{
+    if (!name || !g_cfg.menuEntry || !(access & GENERIC_READ) || (access & GENERIC_WRITE) || !IsMenuFile(name)) return false;
+    static bool warned = false;
+    if (MenuDetectionReady()) return true;
+    if (!warned) Log("Pause menu: the menu code was not found on this game version - no Save entry (the save key still works)");
+    warned = true;
+    return false;
+}
+
 HANDLE WINAPI HookCreateFileW(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disp, DWORD flags, HANDLE tmpl)
 {
+    if (WantsMenuPatch(name, access))
+    {
+        std::wstring patched = PatchedMenuFile(name);
+        if (!patched.empty()) return g_origCreateFileW(patched.c_str(), access, share, sa, disp, flags, tmpl);
+    }
     HANDLE h = g_origCreateFileW(name, access, share, sa, disp, flags, tmpl);
     if (name) TrackOpen(h, name, access);
     return h;
@@ -666,12 +782,15 @@ HANDLE WINAPI HookCreateFileW(LPCWSTR name, DWORD access, DWORD share, LPSECURIT
 
 HANDLE WINAPI HookCreateFileA(LPCSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disp, DWORD flags, HANDLE tmpl)
 {
-    HANDLE h = g_origCreateFileA(name, access, share, sa, disp, flags, tmpl);
-    if (name)
+    wchar_t w[MAX_PATH * 2];
+    bool wide = name && MultiByteToWideChar(CP_ACP, 0, name, -1, w, MAX_PATH * 2);
+    if (wide && WantsMenuPatch(w, access))
     {
-        wchar_t w[MAX_PATH * 2];
-        if (MultiByteToWideChar(CP_ACP, 0, name, -1, w, MAX_PATH * 2)) TrackOpen(h, w, access);
+        std::wstring patched = PatchedMenuFile(w);
+        if (!patched.empty()) return g_origCreateFileW(patched.c_str(), access, share, sa, disp, flags, tmpl);
     }
+    HANDLE h = g_origCreateFileA(name, access, share, sa, disp, flags, tmpl);
+    if (wide) TrackOpen(h, w, access);
     return h;
 }
 
@@ -744,7 +863,10 @@ void FindSaveFiles(const std::wstring& dir, int depth, std::vector<FoundFile>& o
         std::wstring p = dir + L"\\" + fd.cFileName;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
         {
-            if (depth > 0 && _wcsicmp(fd.cFileName, L"IVSaveAnywhere") != 0) FindSaveFiles(p, depth - 1, out);
+            // Only the game's own save folders (Profiles\<id>, savegames\<id>), not copies next to them
+            bool top = dir == g_gameSaveRoot;
+            if (depth > 0 && (!top || !_wcsicmp(fd.cFileName, L"Profiles") || !_wcsicmp(fd.cFileName, L"savegames")))
+                FindSaveFiles(p, depth - 1, out);
         }
         else if (IsSaveFileName(fd.cFileName))
             out.push_back({p, ((uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime,
@@ -753,10 +875,54 @@ void FindSaveFiles(const std::wstring& dir, int depth, std::vector<FoundFile>& o
     FindClose(f);
 }
 
+// The game has finished writing a save file: decide whether it is one of ours, and if so store the record
+void OnSaveWritten(const FoundFile& f)
+{
+    ULONGLONG now = GetTickCount64();
+    Snapshot s;
+    const char* how = nullptr;
+    std::string whyNot;
+    EnterCriticalSection(&g_cs);
+    if (g_savePending && f.mtime + 20000000ULL >= g_pendingSinceFt)
+    {
+        s = g_pendingSnap;
+        g_savePending = false;
+        how = g_pendingFrom;
+        g_ignoreReadsUntil = now + 20000;
+    }
+    LeaveCriticalSection(&g_cs);
+
+    if (!how)
+    {
+        Log("Game saved %s - normal save (safehouse or autosave), position not kept", Narrow(f.path).c_str());
+        DeleteFileW(RecordPathFor(f.path).c_str()); // an older record for this slot no longer applies
+        return;
+    }
+
+    uint64_t size = 0;
+    uint64_t hash = HashFile(f.path, &size);
+    s.saveFile = f.path;
+    s.saveHash = hash;
+    s.saveSize = size;
+    s.savedAt = NowText();
+    if (hash && WriteRecord(s))
+    {
+        Log("Saved (%s): %s (hash %016llX) at %.1f, %.1f, %.1f%s", how, Narrow(f.path).c_str(), (unsigned long long)hash, s.x, s.y,
+            s.z, s.inCar ? " in a vehicle" : "");
+        EnterCriticalSection(&g_cs);
+        g_messageForGame = "Saved here. Loading this save continues from this spot.";
+        LeaveCriticalSection(&g_cs);
+    }
+    else
+        Log("Could not store the record for %s", Narrow(f.path).c_str());
+}
+
 DWORD WINAPI WatcherThread(LPVOID)
 {
-    std::wstring lastPath;
-    uint64_t lastMtime = 0, lastSize = 0;
+    // Every save file's last write time and size; a change that holds still for one poll is a finished save
+    using Stamp = std::pair<uint64_t, uint64_t>;
+    std::unordered_map<std::wstring, Stamp> known, changing;
+    bool primed = false;
     for (;;)
     {
         Sleep(400);
@@ -764,54 +930,28 @@ DWORD WINAPI WatcherThread(LPVOID)
 
         if (g_loadscreenShown && *g_loadscreenShown) g_lastLoadscreenTick = now;
 
-        // 1. A save in progress: wait for the game to write a save file, then store the record next to it
         EnterCriticalSection(&g_cs);
-        bool pending = g_savePending;
-        uint64_t since = g_pendingSinceFt;
-        bool expired = pending && now > g_pendingDeadline;
+        bool expired = g_savePending && now > g_pendingDeadline;
         if (expired) g_savePending = false;
         LeaveCriticalSection(&g_cs);
         if (expired) Log("Save menu closed without a save (no save file was written)");
 
-        if (pending && !expired)
+        // 1. Save files the game wrote
+        std::vector<FoundFile> files;
+        FindSaveFiles(g_gameSaveRoot, 3, files);
+        for (auto& f : files)
         {
-            std::vector<FoundFile> files;
-            FindSaveFiles(g_gameSaveRoot, 3, files);
-            const FoundFile* newest = nullptr;
-            for (auto& f : files)
-                if (f.mtime + 20000000ULL >= since && (!newest || f.mtime > newest->mtime)) newest = &f;
-            if (newest && newest->path == lastPath && newest->mtime == lastMtime && newest->size == lastSize && newest->size > 0)
-            {
-                uint64_t size = 0;
-                uint64_t hash = HashFile(newest->path, &size);
-                EnterCriticalSection(&g_cs);
-                Snapshot s = g_pendingSnap;
-                g_savePending = false;
-                g_ignoreReadsUntil = GetTickCount64() + 20000;
-                LeaveCriticalSection(&g_cs);
-                s.saveFile = newest->path;
-                s.saveHash = hash;
-                s.saveSize = size;
-                s.savedAt = NowText();
-                if (hash && WriteRecord(s))
-                {
-                    Log("Saved: %s (hash %016llX) at %.1f, %.1f, %.1f%s", Narrow(newest->path).c_str(), (unsigned long long)hash,
-                        s.x, s.y, s.z, s.inCar ? " in a vehicle" : "");
-                    EnterCriticalSection(&g_cs);
-                    g_messageForGame = "Saved here. Loading this save continues from this spot.";
-                    LeaveCriticalSection(&g_cs);
-                }
-                else
-                    Log("Could not store the record for %s", Narrow(newest->path).c_str());
-                lastPath.clear();
-            }
-            else if (newest)
-            {
-                lastPath = newest->path;
-                lastMtime = newest->mtime;
-                lastSize = newest->size;
-            }
+            Stamp st{f.mtime, f.size};
+            if (!primed) { known[f.path] = st; continue; }
+            auto k = known.find(f.path);
+            if (k != known.end() && k->second == st) { changing.erase(f.path); continue; }
+            auto c = changing.find(f.path);
+            if (c == changing.end() || c->second != st || f.size == 0) { changing[f.path] = st; continue; }
+            changing.erase(c);
+            known[f.path] = st;
+            OnSaveWritten(f);
         }
+        primed = true;
 
         // 2. Save files the game read in full: if one still matches its record, it is a candidate to resume
         std::vector<ReadEvent> reads;
@@ -912,28 +1052,19 @@ float Dist(float ax, float ay, float az, float bx, float by, float bz)
     return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
 
-void TrySave()
+// Why the player's spot can't be kept right now, or empty if it can
+std::string WhyNotSavable(int32_t player, N::Ped ped)
 {
-    int32_t player = N::PlayerIndex();
-    N::Ped ped = N::PlayerPed(player);
-    if (!ped || !N::IsPlayerPlaying(player) || N::IsCharDead(ped))
-    {
-        N::Print("Can't save right now.");
-        return;
-    }
-    if (N::IsNetworkSession())
-    {
-        N::Print("Can't save in multiplayer.");
-        return;
-    }
-    if (N::MissionFlag() && !g_cfg.allowDuringMission)
-    {
-        N::Print("Can't save during a mission. GTA IV saves don't keep mission progress.");
-        Log("Save refused: a mission is active");
-        return;
-    }
+    if (!ped || !N::IsPlayerPlaying(player) || N::IsCharDead(ped)) return "the player isn't playable";
+    if (N::IsNetworkSession()) return "multiplayer";
+    if (!N::IsPlayerControlOn(player)) return "the player has no control (cutscene or safehouse save)";
+    if (N::MissionFlag() && !g_cfg.allowDuringMission) return "a mission is active";
+    return {};
+}
 
-    Snapshot s;
+void CaptureSnapshot(int32_t player, N::Ped ped, Snapshot& s)
+{
+    s = Snapshot{};
     s.episode = N::Episode();
     s.money = N::Money(player);
     N::GetCharCoords(ped, s.x, s.y, s.z);
@@ -963,6 +1094,153 @@ void TrySave()
             s.dirt = N::GetDirt(v);
         }
     }
+}
+
+// The pause menu's "Save" row: which menu screen is shown and which row is selected (patterns from FusionFix)
+int32_t* g_menuScreen;          // the screen shown, 0 = the Game tab
+uint8_t* g_menuScreens;         // the game's table of screens: header[16], options*, count, capacity (24 bytes each)
+int32_t* g_menuId;
+int(__cdecl* g_getSelectedItem)(int menuId);
+std::atomic<bool> g_menuSaveRequested{false};
+std::atomic<ULONGLONG> g_menuSaveRequestTick{0};
+
+bool MenuDetectionReady()
+{
+    if (g_menuScreen && g_menuScreens && g_menuId && g_getSelectedItem) return true;
+    static int attempts = 0;
+    static ULONGLONG lastTry = 0;
+    ULONGLONG now = GetTickCount64();
+    if ((lastTry && now - lastTry < 1000) || ++attempts > 20) return false;
+    lastTry = now;
+    // FusionFix hooks the start of this function; the two addresses read here are further in
+    uint8_t* p = FindFirst({"0F B7 14 CD ? ? ? ? 8B C2"});
+    if (p)
+    {
+        p -= 0x15;
+        g_menuScreens = ReadAt<uint8_t*>(p + 0x19) - 0x14;
+        g_menuScreen = ReadAt<int32_t*>(p + 0x0E);
+    }
+    if ((p = FindFirst({"FF 35 ? ? ? ? E8 ? ? ? ? 83 C4 ? 85 C0 79", "8B 0D ? ? ? ? 53 51 E8 ? ? ? ? 83 C4 ? 84 C0"})))
+        g_menuId = ReadAt<int32_t*>(p + 2);
+    if ((p = FindFirst({"8B 44 24 ? 83 F8 ? 74 ? 8B 0C 85 ? ? ? ? 85 C9 74 ? 80 B8 ? ? ? ? ? 74 ? 8B 81 ? ? ? ? C3 B8",
+                        "8B 4C 24 ? 83 F9 ? 74 ? 8B 04 8D ? ? ? ? 85 C0 74 ? 80 B9 ? ? ? ? ? 74 ? 8B 80 ? ? ? ? C3 B8"})))
+        g_getSelectedItem = (decltype(g_getSelectedItem))p;
+    bool ok = g_menuScreen && g_menuScreens && g_menuId && g_getSelectedItem;
+    Log("Pause menu code: screen=%d screens=%d menuId=%d selectedItem=%d", g_menuScreen != nullptr, g_menuScreens != nullptr,
+        g_menuId != nullptr, g_getSelectedItem != nullptr);
+    return ok;
+}
+
+bool SelectHeld()
+{
+    if ((GetAsyncKeyState(VK_RETURN) & 0x8000) || (GetAsyncKeyState(VK_SPACE) & 0x8000) || (GetAsyncKeyState(VK_LBUTTON) & 0x8000))
+        return true;
+    if (g_xinputGetState)
+        for (DWORD i = 0; i < 4; i++)
+        {
+            PadState st{};
+            if (g_xinputGetState(i, &st) == 0 && (st.buttons & 0x1000)) return true; // A
+        }
+    return false;
+}
+
+std::string MenuRowLabel(int32_t screen, int32_t row)
+{
+    if (!g_menuScreens || screen < 0 || screen >= 73 || row < 0) return {};
+    uint8_t* entry = g_menuScreens + 24 * screen;
+    uint8_t* options;
+    uint16_t count;
+    memcpy(&options, entry + 16, sizeof options);
+    memcpy(&count, entry + 20, sizeof count);
+    if (!options || row >= count) return {};
+    char label[17] = {};
+    memcpy(label, options + 22 * row + 1, 16);
+    return label;
+}
+
+// Every frame, paused or not: when the pause menu closes because its Save row was chosen, ask for a save
+void TrackMenu(bool inMenu)
+{
+    static bool wasInMenu = false, selectWasHeld = false;
+    static int32_t screen = -1, row = -1;
+    static int32_t selectScreen = -1, selectRow = -1;
+    static ULONGLONG selectTick = 0;
+    ULONGLONG now = GetTickCount64();
+    if (inMenu)
+    {
+        // The selected row is cleared while the menu closes: keep the last real one
+        bool menuCode = g_menuScreen && g_menuScreens && g_menuId && g_getSelectedItem;
+        int32_t s = menuCode ? *g_menuScreen : -1;
+        int32_t r = menuCode && s >= 0 ? g_getSelectedItem(*g_menuId) : -1;
+        if (s >= 0 && r >= 0) { screen = s; row = r; }
+        // What was selected when a select button went down
+        bool held = GameHasFocus() && SelectHeld();
+        if (held && !selectWasHeld)
+        {
+            selectScreen = screen;
+            selectRow = row;
+            selectTick = now;
+        }
+        selectWasHeld = held;
+    }
+    else if (wasInMenu)
+    {
+        std::string label = MenuRowLabel(selectScreen, selectRow);
+        // The game closes the menu 100-200 ms after the press that chose the row
+        bool chosen = selectTick && now - selectTick < 400 && selectScreen == 0 && label == "MH_SAV";
+        if (chosen || (selectScreen == 0 && label == "MH_SAV"))
+            Log("Pause menu closed with Save selected %llu ms after a select press%s",
+                selectTick ? (unsigned long long)(now - selectTick) : 0ULL, chosen ? " - opening the save screen" : " - not chosen, no save");
+        if (chosen)
+        {
+            g_menuSaveRequested = true;
+            g_menuSaveRequestTick = now;
+        }
+        // A save screen the mod opened has closed: the game has written the save by now, or it was cancelled
+        EnterCriticalSection(&g_cs);
+        if (g_savePending && g_pendingDeadline > now + 5000) g_pendingDeadline = now + 5000;
+        LeaveCriticalSection(&g_cs);
+        screen = row = selectScreen = selectRow = -1;
+        selectTick = 0;
+        selectWasHeld = false;
+    }
+    wasInMenu = inMenu;
+}
+
+// The game doesn't run its frame while a menu is open (pause menu, save screen), so menus are watched from a
+// thread of its own
+DWORD WINAPI MenuWatchThread(LPVOID)
+{
+    for (;;)
+    {
+        Sleep(10);
+        if (!g_origGameProcess || !g_userPause) continue; // after the game code is ready
+        if (g_cfg.menuEntry) MenuDetectionReady();
+        bool inMenu = *g_userPause || (g_scriptPause && *g_scriptPause) || (g_menuActive && *g_menuActive);
+        TrackMenu(inMenu);
+    }
+}
+
+void TrySave(const char* from)
+{
+    int32_t player = N::PlayerIndex();
+    N::Ped ped = N::PlayerPed(player);
+    std::string why = WhyNotSavable(player, ped);
+    if (why == "a mission is active")
+    {
+        N::Print("Can't save during a mission. GTA IV saves don't keep mission progress.");
+        Log("Save refused: a mission is active");
+        return;
+    }
+    if (!why.empty())
+    {
+        N::Print("Can't save right now.");
+        Log("Save refused: %s", why.c_str());
+        return;
+    }
+
+    Snapshot s;
+    CaptureSnapshot(player, ped, s);
     if (g_nativeMissing)
     {
         N::Print("Save Anywhere can't read the game state on this game version. See IVSaveAnywhere.log.");
@@ -972,12 +1250,13 @@ void TrySave()
 
     EnterCriticalSection(&g_cs);
     g_pendingSnap = s;
+    g_pendingFrom = from;
     g_savePending = true;
     g_pendingSinceFt = NowFt();
     g_pendingDeadline = GetTickCount64() + 10 * 60 * 1000;
     LeaveCriticalSection(&g_cs);
 
-    Log("Save requested at %.1f, %.1f, %.1f (episode %u, room %08X%s) - opening the save menu", s.x, s.y, s.z, s.episode,
+    Log("Save requested (%s) at %.1f, %.1f, %.1f (episode %u, room %08X%s) - opening the save menu", from, s.x, s.y, s.z, s.episode,
         s.roomKey, s.inCar ? ", in a vehicle" : "");
     N::ActivateSaveMenu();
 }
@@ -1140,6 +1419,7 @@ void OnFrame()
     if (savePressed && (userPause || scriptPause || menu))
         Log("Save key pressed while the game is paused or in a menu (pause=%d scriptPause=%d menu=%d) - ignored", userPause, scriptPause, menu);
 
+
     // Only while the game runs (no menu, no script pause): natives are safe to call
     if (userPause || scriptPause || menu) return;
 
@@ -1173,7 +1453,13 @@ void OnFrame()
 
     CheckResume(now, player, ped);
 
-    if (savePressed) TrySave();
+    if (savePressed) TrySave("save key");
+    if (g_menuSaveRequested && now - g_menuSaveRequestTick >= 150)
+    {
+        // Shortly after the pause menu closed, once the game runs again
+        g_menuSaveRequested = false;
+        if (now - g_menuSaveRequestTick < 5000) TrySave("pause menu");
+    }
 
     std::string msg;
     EnterCriticalSection(&g_cs);
@@ -1238,6 +1524,7 @@ bool InstallGameHooks()
         return false;
     }
     g_origGameProcess = (void(__cdecl*)())ReplaceCall(process, (void*)GameProcessHook);
+    if (g_cfg.menuEntry) MenuDetectionReady();
     Log("Ready. Save key: %s", Narrow(IniString(L"SaveKey", L"F5")).c_str());
     return true;
 }
@@ -1276,6 +1563,7 @@ void Init()
     if (xi) g_xinputGetState = (XInputGetState_t)GetProcAddress(xi, "XInputGetState");
 
     CloseHandle(CreateThread(nullptr, 0, WatcherThread, nullptr, 0, nullptr));
+    CloseHandle(CreateThread(nullptr, 0, MenuWatchThread, nullptr, 0, nullptr));
 
     if (FindGamePatterns()) InstallGameHooks();
     else CloseHandle(CreateThread(nullptr, 0, WaitForGameCode, nullptr, 0, nullptr));
